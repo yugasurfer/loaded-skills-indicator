@@ -415,3 +415,228 @@ def available() -> dict:
     with _lock:
         _available_cache[key] = (now, result)
     return result
+
+
+# --------------------------------------------------- skill document preview --
+
+# Read-only preview of a skill's own Markdown tree (SKILL.md + references/…).
+_CATALOG_TTL = 30.0
+_MAX_PREVIEW_FILES = 300
+_MAX_PREVIEW_BYTES = 512 * 1024
+_EXCLUDED_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"
+})
+_catalog_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _plugin_skill_roots() -> list[tuple[str, Path]]:
+    """``(plugin_id, skills_dir)`` for installed plugins that ship skills.
+
+    Plugin skills can be referenced as ``plugin-id:skill-name`` in a transcript
+    (``skill_view`` calls), so preview resolution needs their directories too.
+    """
+    homes = [_hermes_home()]
+    try:
+        from hermes_constants import get_default_hermes_root
+        homes.append(Path(get_default_hermes_root()))
+    except Exception:
+        pass
+    out: list[tuple[str, Path]] = []
+    for home in dict.fromkeys(homes):
+        try:
+            entries = sorted((home / "plugins").iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            skills_dir = entry / "skills"
+            if skills_dir.is_dir():
+                out.append((entry.name, skills_dir))
+    return out
+
+
+def _under_skill_root(path: Path, root: Path) -> bool:
+    """True when no ancestor ABOVE *path.parent* (up to *root*) is itself a skill."""
+    cur = path.parent.parent
+    while cur != root and cur != cur.parent:
+        if (cur / "SKILL.md").is_file():
+            return False
+        cur = cur.parent
+    return True
+
+
+def _skill_entries() -> list[dict]:
+    """Ordered ``{name, aliases, dir, category, description}`` entries, this
+    profile's skills first, then bundled roots, then plugin-provided skills.
+    First alias match wins — the same precedence the agent uses for lookups."""
+    entries: list[dict] = []
+    seen: set[str] = set()
+
+    def add(skill_md: Path, root: Path, plugin_id: str = "") -> None:
+        info = _describe(skill_md, root)
+        if not info:
+            return
+        directory = skill_md.parent
+        try:
+            rel = directory.relative_to(root).as_posix()
+        except ValueError:
+            rel = directory.name
+        aliases = {info["name"], directory.name, rel, rel + "/SKILL.md"}
+        if plugin_id:
+            for alias in (info["name"], directory.name, rel):
+                aliases.add(f"{plugin_id}:{alias}")
+        new_aliases = {a for a in aliases if a and a not in seen}
+        if not new_aliases:
+            return
+        seen.update(new_aliases)
+        entries.append({
+            "name": info["name"],
+            "display_name": f"{plugin_id}:{info['name']}" if plugin_id else info["name"],
+            "aliases": sorted(new_aliases),
+            "dir": directory,
+            "category": info["category"],
+            "description": info["description"],
+        })
+
+    for root in _skill_roots():
+        try:
+            files = sorted(root.glob("**/SKILL.md"))
+        except OSError:
+            continue
+        for skill_md in files[:_MAX_SKILL_FILES]:
+            if _under_skill_root(skill_md, root):
+                add(skill_md, root)
+    for plugin_id, root in _plugin_skill_roots():
+        try:
+            files = sorted(root.glob("**/SKILL.md"))
+        except OSError:
+            continue
+        for skill_md in files[:_MAX_SKILL_FILES]:
+            if _under_skill_root(skill_md, root):
+                add(skill_md, root, plugin_id)
+    return entries
+
+
+def _skill_catalog() -> dict[str, dict]:
+    """Profile-scoped alias -> skill entry index, cached briefly."""
+    key = str(_hermes_home())
+    now = time.monotonic()
+    with _lock:
+        hit = _catalog_cache.get(key)
+        if hit and now - hit[0] < _CATALOG_TTL:
+            return hit[1]
+    index: dict[str, dict] = {}
+    for entry in _skill_entries():
+        for alias in entry["aliases"]:
+            index.setdefault(alias, entry)
+    with _lock:
+        _catalog_cache[key] = (now, index)
+        if len(_catalog_cache) > 16:
+            for old in sorted(_catalog_cache, key=lambda k: _catalog_cache[k][0])[: len(_catalog_cache) - 16]:
+                _catalog_cache.pop(old, None)
+    return index
+
+
+def _resolve_skill(name: str) -> dict | None:
+    clean = (name or "").strip().replace("\\", "/").lstrip("/")
+    if not clean:
+        return None
+    catalog = _skill_catalog()
+    return catalog.get(clean) or catalog.get(clean.rsplit("/", 1)[-1])
+
+
+def _skill_files(directory: Path) -> list[dict]:
+    """Markdown files inside ONE skill's core folder and subfolders.
+
+    SKILL.md always comes first, then root-level docs, then folder groups in
+    path order. Nested SKILL.md files belong to their own skill and are skipped.
+    """
+    try:
+        root_resolved = directory.resolve()
+        candidates = sorted(directory.rglob("*"))
+    except OSError:
+        return []
+    files: list[dict] = []
+    for path in candidates:
+        if len(files) >= _MAX_PREVIEW_FILES:
+            break
+        try:
+            rel = path.relative_to(directory).as_posix()
+        except ValueError:
+            continue
+        if any(part.startswith(".") or part in _EXCLUDED_DIRS for part in rel.split("/")):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.suffix.lower() != ".md":
+            continue
+        if path.name.upper() == "SKILL.MD" and path.parent != directory:
+            continue  # nested skill; its own core folder owns that file
+        try:
+            if not path.resolve().is_relative_to(root_resolved):
+                continue
+            size = path.stat().st_size
+        except (OSError, ValueError):
+            continue
+        section = "Main" if rel.upper() == "SKILL.MD" else (rel.split("/", 1)[0] + "/" if "/" in rel else "Skill folder")
+        files.append({"path": rel, "label": rel, "section": section, "bytes": size})
+    files.sort(key=lambda f: (
+        0 if f["path"].upper() == "SKILL.MD" else 1,
+        0 if "/" not in f["path"] else 1,
+        f["path"].lower()
+    ))
+    return files
+
+
+@router.get("/files")
+def files(name: str = Query("", description="Skill name, plugin:skill, or skill path")) -> dict:
+    """List SKILL.md plus every Markdown file in the skill folder/subfolders."""
+    entry = _resolve_skill(name)
+    if not entry:
+        return {"ok": False, "error": "Skill not found", "name": name, "files": []}
+    return {
+        "ok": True,
+        "name": name,
+        "skill": entry["display_name"],
+        "main": "SKILL.md",
+        "files": _skill_files(entry["dir"]),
+        "generated_at": time.time()
+    }
+
+
+@router.get("/file")
+def file(name: str = Query(""), path: str = Query("")) -> dict:
+    """Full UTF-8 text of one whitelisted Markdown file inside a skill."""
+    rel = (path or "").strip().replace("\\", "/")
+    if not rel or rel.startswith("/") or ".." in rel.split("/") or not rel.lower().endswith(".md"):
+        return {"ok": False, "error": "Invalid skill file path", "name": name, "path": path}
+    entry = _resolve_skill(name)
+    if not entry:
+        return {"ok": False, "error": "Skill not found", "name": name, "path": rel}
+    allowed = {f["path"] for f in _skill_files(entry["dir"])}
+    if rel not in allowed:
+        return {"ok": False, "error": "File not in this skill", "name": name, "path": rel}
+    target = entry["dir"] / rel
+    try:
+        if not target.resolve().is_relative_to(entry["dir"].resolve()):
+            return {"ok": False, "error": "File escapes the skill folder", "name": name, "path": rel}
+        with target.open("rb") as fh:
+            raw = fh.read(_MAX_PREVIEW_BYTES + 1)
+    except OSError:
+        return {"ok": False, "error": "Could not read file", "name": name, "path": rel}
+    truncated = len(raw) > _MAX_PREVIEW_BYTES
+    if truncated:
+        raw = raw[:_MAX_PREVIEW_BYTES]
+    text = raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+    return {
+        "ok": True,
+        "name": name,
+        "skill": entry["display_name"],
+        "path": rel,
+        "label": rel,
+        "content": text,
+        "bytes": len(raw),
+        "truncated": truncated,
+        "generated_at": time.time()
+    }

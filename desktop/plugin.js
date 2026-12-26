@@ -32,17 +32,57 @@ import {
   useValue
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 const QUERY_KEY = ['loaded-skills']
 const PAGE_PATH = '/loaded-skills'
 const REFRESH_MS = 5000
 const EVENT_THROTTLE_MS = 1200
 
-// ctx.rest / ctx.os.writeClipboard, bound once in register() — the components
-// below are module-level.
+// ctx.rest / ctx.os.writeClipboard / ctx.storage, bound once in register() —
+// the components below are module-level.
 let rest = null
 let writeClipboard = null
+let openExternal = null
+let storage = null
+
+/* ---------- preview selection (persisted per install) ---------- */
+
+const $selectedSkill = atom(null)      // skill name whose docs are open
+const $fileBySkill = atom({})          // skill name -> last viewed relative .md path
+const $splitPct = atom(75)             // preview share of the browser height
+
+function persistPreview() {
+  if (!storage || typeof storage.set !== 'function') return
+  try {
+    storage.set('preview', {
+      selected: $selectedSkill.get(),
+      files: $fileBySkill.get(),
+      split: $splitPct.get()
+    })
+  } catch (e) {
+    /* storage is best-effort */
+  }
+}
+
+function selectSkill(name) {
+  $selectedSkill.set(name || null)
+  persistPreview()
+}
+
+function choosePreviewFile(name, path) {
+  if (!name || !path) return
+  $fileBySkill.set({ ...$fileBySkill.get(), [name]: path })
+  persistPreview()
+}
+
+function setSplitPct(pct) {
+  const clamped = Math.min(85, Math.max(25, Math.round(pct)))
+  if (clamped !== $splitPct.get()) {
+    $splitPct.set(clamped)
+    persistPreview()
+  }
+}
 
 /* ---------- data ---------- */
 
@@ -197,6 +237,38 @@ function useAvailableSkills() {
   })
 }
 
+/* ---------- skill Markdown preview data ---------- */
+
+function useProfile() {
+  try {
+    return useValue(host.state.profile) || ''
+  } catch (e) {
+    return ''
+  }
+}
+
+function useSkillFiles(name) {
+  const profile = useProfile()
+  return useQuery({
+    queryKey: [...QUERY_KEY, 'files', profile, name || ''],
+    queryFn: () => rest('/files?name=' + encodeURIComponent(name)),
+    enabled: !!rest && !!name,
+    staleTime: 30000,
+    retry: 1
+  })
+}
+
+function useSkillDoc(name, path) {
+  const profile = useProfile()
+  return useQuery({
+    queryKey: [...QUERY_KEY, 'doc', profile, name || '', path || ''],
+    queryFn: () => rest('/file?name=' + encodeURIComponent(name) + '&path=' + encodeURIComponent(path)),
+    enabled: !!rest && !!name && !!path,
+    staleTime: 30000,
+    retry: 1
+  })
+}
+
 /** Drop `/<skill>` into the composer — the user reviews and sends it. Never
  *  submits on its own: a click must not spend a turn. */
 function insertSkillCommand(name) {
@@ -234,6 +306,593 @@ function insertSkillCommand(name) {
     .catch(copy)
 }
 
+/* ---------- simple, normalized Markdown renderer ---------- */
+
+const MD = {
+  root: {
+    fontSize: 12.5,
+    lineHeight: 1.58,
+    color: 'var(--ui-text-secondary)',
+    maxWidth: '84ch',
+    padding: '12px 16px 32px',
+    overflowWrap: 'anywhere'
+  },
+  p: { margin: '0 0 10px' },
+  h: [
+    null,
+    { fontSize: '1.4em', fontWeight: 650, margin: '18px 0 8px', lineHeight: 1.3 },
+    { fontSize: '1.25em', fontWeight: 640, margin: '16px 0 7px', lineHeight: 1.32 },
+    { fontSize: '1.12em', fontWeight: 620, margin: '14px 0 6px', lineHeight: 1.35 },
+    { fontSize: '1.04em', fontWeight: 620, margin: '12px 0 5px' },
+    { fontSize: '0.98em', fontWeight: 600, margin: '10px 0 4px' },
+    { fontSize: '0.94em', fontWeight: 600, margin: '10px 0 4px', color: 'var(--ui-text-tertiary)' }
+  ],
+  codeInline: {
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontSize: '0.91em',
+    padding: '1px 4px',
+    borderRadius: 4,
+    background: 'var(--ui-stroke-tertiary)',
+    color: 'inherit'
+  },
+  codeWrap: { border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, margin: '0 0 12px', overflow: 'hidden' },
+  codeLang: { padding: '4px 10px', fontSize: 10, color: 'var(--ui-text-quaternary)', borderBottom: '1px solid var(--ui-stroke-secondary)' },
+  pre: {
+    margin: 0,
+    padding: '10px 12px',
+    overflowX: 'auto',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontSize: 11.5,
+    lineHeight: 1.5,
+    whiteSpace: 'pre'
+  },
+  ul: { margin: '0 0 10px', paddingLeft: 22, listStyleType: 'disc' },
+  ol: { margin: '0 0 10px', paddingLeft: 22, listStyleType: 'decimal' },
+  /** Desktop resets list-style, so markers are set both inline and via a
+   *  scoped ::marker rule that keeps them dim without dimming the text. */
+  markerCss: '.lsi-md ul{list-style-type:disc}.lsi-md ul ul{list-style-type:circle}.lsi-md ul ul ul{list-style-type:square}.lsi-md ul::marker,.lsi-md ol::marker{color:var(--ui-text-quaternary)}',
+  li: { margin: '3px 0' },
+  quote: { margin: '0 0 10px', borderLeft: '2px solid var(--ui-stroke-secondary)', paddingLeft: 12, opacity: 0.92 },
+  hr: { border: 'none', borderTop: '1px solid var(--ui-stroke-secondary)', margin: '14px 0' },
+  table: { borderCollapse: 'collapse', width: '100%', fontSize: 11.5, margin: '0 0 12px' },
+  th: { border: '1px solid var(--ui-stroke-secondary)', padding: '5px 8px', textAlign: 'left', fontWeight: 620, background: 'var(--ui-stroke-tertiary)' },
+  td: { border: '1px solid var(--ui-stroke-secondary)', padding: '5px 8px', textAlign: 'left', verticalAlign: 'top' },
+  link: { color: 'var(--ui-accent)', textDecoration: 'underline', cursor: 'pointer' }
+}
+
+const INLINE_RE = /(`+)([^`]*?)\1|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*]+)\*|_([^_]+)_|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
+
+function slugifyHeading(text) {
+  return String(text || '').toLowerCase().replace(/[`*_~[\]()]/g, '').replace(/[^a-z0-9\-\s]/g, '').trim().replace(/\s+/g, '-') || 'section'
+}
+
+function renderInline(text, key, onLink) {
+  const nodes = []
+  const src = String(text == null ? '' : text)
+  const re = new RegExp(INLINE_RE.source, 'g')
+  let last = 0
+  let m
+  let i = 0
+  while ((m = re.exec(src)) !== null) {
+    const end = re.lastIndex
+    if (m.index > last) nodes.push(src.slice(last, m.index))
+    const k = key + '-i' + (i++)
+    if (m[1]) nodes.push(jsx('code', { key: k, style: MD.codeInline, children: m[2] }))
+    else if (m[3]) nodes.push(jsx('strong', { key: k, children: renderInline(m[3], k, onLink) }))
+    else if (m[4]) nodes.push(jsx('del', { key: k, children: renderInline(m[4], k, onLink) }))
+    else if (m[5]) nodes.push(jsx('em', { key: k, children: renderInline(m[5], k, onLink) }))
+    else if (m[6]) nodes.push(jsx('em', { key: k, children: renderInline(m[6], k, onLink) }))
+    else if (m[7]) {
+      const label = m[7]
+      const href = m[8]
+      nodes.push(jsx('a', {
+        key: k,
+        href,
+        style: MD.link,
+        onClick: e => {
+          e.preventDefault()
+          e.stopPropagation()
+          if (onLink) onLink(href)
+        },
+        children: renderInline(label, k + 'l', onLink)
+      }))
+    }
+    last = end
+  }
+  if (last < src.length) nodes.push(src.slice(last))
+  return nodes
+}
+
+function isBlockStart(line) {
+  return /^\s*(?:`{3,}|~{3,}|>|#{1,6}\s|[-*+]\s|\d+[.)]\s|-{3,}|\*{3,}|_{3,})/.test(line)
+}
+
+function splitTableRow(line) {
+  const s = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '')
+  return s.split('|').map(c => c.trim())
+}
+
+function isTableSeparator(line) {
+  return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line || '')
+}
+
+function parseListBlock(lines, start) {
+  const first = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[start])
+  const root = { ordered: /^\d/.test(first[2]), items: [] }
+  const stack = [{ indent: first[1].length, list: root }]
+  let i = start
+  while (i < lines.length) {
+    const m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(lines[i])
+    if (m) {
+      const indent = m[1].length
+      const ordered = /^\d/.test(m[2])
+      let top = stack[stack.length - 1]
+      while (stack.length > 1 && indent < top.indent) {
+        stack.pop()
+        top = stack[stack.length - 1]
+      }
+      if (indent > top.indent && top.list.items.length) {
+        const child = { ordered, items: [] }
+        top.list.items[top.list.items.length - 1].children.push(child)
+        stack.push({ indent, list: child })
+        top = stack[stack.length - 1]
+      } else if (top.list.ordered !== ordered) {
+        break
+      }
+      top.list.items.push({ text: m[3], children: [] })
+      i++
+      continue
+    }
+    if (lines[i].trim() && /^\s{2,}/.test(lines[i]) && stack.length) {
+      const top = stack[stack.length - 1].list
+      const last = top.items[top.items.length - 1]
+      if (last) {
+        last.text += ' ' + lines[i].trim()
+        i++
+        continue
+      }
+    }
+    break
+  }
+  return { list: root, next: i }
+}
+
+function renderListNode(list, key, onLink) {
+  const kids = list.items.map((item, idx) => {
+    const children = [renderInline(item.text, key + '-' + idx, onLink)]
+    for (let c = 0; c < item.children.length; c++) {
+      children.push(renderListNode(item.children[c], key + '-' + idx + '-' + c, onLink))
+    }
+    return jsx('li', { key: 'li-' + idx, style: MD.li, children })
+  })
+  return jsx(list.ordered ? 'ol' : 'ul', { key, style: list.ordered ? MD.ol : MD.ul, children: kids })
+}
+
+/** Full document body, normalized simple Markdown, zero raw HTML. */
+function renderMarkdown(text, onLink) {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').replace(/^\ufeff/, '').replace(/\t/g, '  ').split('\n')
+  const out = []
+  const usedIds = new Map()
+  let i = 0
+  let n = 0
+
+  const uniqueId = label => {
+    const base = slugifyHeading(label)
+    const seen = usedIds.get(base) || 0
+    usedIds.set(base, seen + 1)
+    return 'lsi-' + base + (seen ? '-' + seen : '')
+  }
+
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.trim()) { i++; continue }
+    const key = 'b' + (n++)
+
+    // Fenced code block — full text preserved.
+    let m = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/.exec(line)
+    if (m) {
+      const fence = m[1]
+      const lang = m[2] || ''
+      const code = []
+      i++
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) code.push(lines[i++])
+      if (i < lines.length) i++
+      out.push(jsxs('div', {
+        key,
+        style: MD.codeWrap,
+        children: [
+          lang ? jsx('div', { key: 'l', style: MD.codeLang, children: lang }) : null,
+          jsx('pre', { key: 'p', style: MD.pre, children: jsx('code', { children: code.join('\n') }) })
+        ]
+      }))
+      continue
+    }
+
+    // Heading (normalized sizes, deterministic anchor id).
+    m = /^\s*(#{1,6})\s+(.+?)\s*#*$/.exec(line)
+    if (m) {
+      const level = m[1].length
+      const label = m[2]
+      const id = uniqueId(label)
+      out.push(jsx('h' + level, {
+        key,
+        id,
+        style: MD.h[level],
+        children: renderInline(label, key, onLink)
+      }))
+      i++
+      continue
+    }
+
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      out.push(jsx('hr', { key, style: MD.hr }))
+      i++
+      continue
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const quote = []
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quote.push(lines[i++].replace(/^\s*>\s?/, ''))
+      }
+      out.push(jsx('blockquote', { key, style: MD.quote, children: renderMarkdown(quote.join('\n'), onLink) }))
+      continue
+    }
+
+    // Simple pipe table.
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const head = splitTableRow(line)
+      const body = []
+      i += 2
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !isBlockStart(lines[i])) {
+        body.push(splitTableRow(lines[i++]))
+      }
+      out.push(jsxs('table', {
+        key,
+        style: MD.table,
+        children: [
+          jsx('thead', { key: 'h', children: jsx('tr', { children: head.map((c, ci) => jsx('th', { key: ci, style: MD.th, children: renderInline(c, key + '-h' + ci, onLink) })) }) }),
+          jsx('tbody', { key: 'b', children: body.map((row, ri) => jsx('tr', { key: ri, children: head.map((_, ci) => jsx('td', { key: ci, style: MD.td, children: renderInline(row[ci] || '', key + '-r' + ri + 'c' + ci, onLink) })) })) })
+        ]
+      }))
+      continue
+    }
+
+    // Nested bullet / numbered lists.
+    m = /^\s*(?:[-*+]|\d+[.)])\s+/.exec(line)
+    if (m) {
+      const parsed = parseListBlock(lines, i)
+      out.push(renderListNode(parsed.list, key, onLink))
+      i = parsed.next
+      continue
+    }
+
+    // Paragraph — join wrapped lines, preserve every word (no truncation).
+    const para = []
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+      para.push(lines[i].trim())
+      i++
+    }
+    out.push(jsx('p', { key, style: MD.p, children: renderInline(para.join(' '), key, onLink) }))
+  }
+  return out
+}
+
+function splitFrontmatter(text) {
+  const src = String(text || '').replace(/\r\n?/g, '\n').replace(/^\ufeff/, '')
+  const m = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(src)
+  if (!m) return { meta: {}, raw: '', body: src }
+  const meta = {}
+  for (const line of m[1].split('\n')) {
+    const fm = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line)
+    if (fm) meta[fm[1].toLowerCase()] = fm[2].trim().replace(/^["']|["']$/g, '')
+  }
+  return { meta, raw: m[1], body: src.slice(m[0].length) }
+}
+
+function resolveDocLink(href, currentPath, paths) {
+  if (!href) return null
+  if (href.startsWith('#')) return { anchor: href.slice(1) }
+  if (/^(https?:|mailto:)/i.test(href)) return { external: href }
+  if (/^(javascript:|data:|vbscript:)/i.test(href)) return null
+  const [rawPath, rawAnchor] = href.split('#')
+  let clean = rawPath.split('?')[0]
+  if (!clean) return rawAnchor ? { anchor: rawAnchor } : null
+  try { clean = decodeURIComponent(clean) } catch (e) { /* keep literal */ }
+  if (!/\.md$/i.test(clean)) return null
+  const base = currentPath.includes('/') ? currentPath.slice(0, currentPath.lastIndexOf('/') + 1) : ''
+  const joined = clean.startsWith('/') ? clean.replace(/^\/+/, '') : base + clean
+  const parts = []
+  for (const part of joined.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') parts.pop()
+    else parts.push(part)
+  }
+  const rel = parts.join('/')
+  return paths.includes(rel) ? { file: rel, anchor: rawAnchor || '' } : { missing: clean }
+}
+
+/* ---------- skill document preview panel ---------- */
+
+function CopyGlyph() {
+  return jsx('svg', {
+    viewBox: '0 0 16 16',
+    width: 13,
+    height: 13,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.4,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': 'true',
+    focusable: 'false',
+    style: { display: 'block' },
+    children: jsxs('g', {
+      children: [
+        jsx('rect', { x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.5 }),
+        jsx('path', { d: 'M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5' })
+      ]
+    })
+  })
+}
+
+function InsertCommandGlyph() {
+  return jsx('svg', {
+    viewBox: '0 0 16 16',
+    width: 13,
+    height: 13,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.4,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': 'true',
+    focusable: 'false',
+    style: { display: 'block' },
+    children: jsxs('g', {
+      children: [
+        jsx('path', { d: 'M6.5 3 3 13' }),
+        jsx('path', { d: 'M8.5 5h4.5M8.5 8h4.5M8.5 11h3' })
+      ]
+    })
+  })
+}
+
+function PreviewToolbar({ name, files, currentPath, onSelectFile, onClose, onInsert, doc }) {
+  const groups = useMemo(() => {
+    const map = new Map()
+    for (const f of files) {
+      if (!map.has(f.section)) map.set(f.section, [])
+      map.get(f.section).push(f)
+    }
+    return [...map.entries()]
+  }, [files])
+  const sizeNote = doc ? (Math.max(1, Math.round(doc.bytes / 1024)) + ' KB' + (doc.truncated ? ' · truncated at 512 KB' : '')) : ''
+  const fileNote = files.length ? files.length + ' md files · ' + sizeNote : ''
+  return jsxs('div', {
+    style: {
+      position: 'sticky',
+      top: 0,
+      zIndex: 1,
+      display: 'flex',
+      alignItems: 'center',
+      gap: 6,
+      flexWrap: 'wrap',
+      padding: '7px 12px',
+      background: 'var(--ui-bg-elevated)',
+      borderBottom: '1px solid var(--ui-stroke-secondary)'
+    },
+    children: [
+      jsx('select', {
+        'aria-label': 'Skill markdown file',
+        value: currentPath,
+        onChange: e => onSelectFile(e.target.value),
+        style: {
+          flex: '1 1 180px',
+          minWidth: 0,
+          height: 25,
+          padding: '0 6px',
+          fontSize: 11.5,
+          color: 'var(--ui-text-primary)',
+          background: 'var(--ui-bg-elevated)',
+          colorScheme: 'dark light',
+          border: '1px solid var(--ui-stroke-secondary)',
+          borderRadius: 6,
+          outline: 'none'
+        },
+        children: groups.map(([section, items]) => jsx('optgroup', {
+          key: section,
+          label: section,
+          children: items.map(f => jsx('option', {
+            key: f.path,
+            value: f.path,
+            style: { background: 'var(--ui-bg-elevated)', color: 'var(--ui-text-primary)' },
+            children: f.label
+          }))
+        }))
+      }),
+      jsx('button', {
+        type: 'button',
+        onClick: () => {
+          if (doc && doc.content && writeClipboard) {
+            try { writeClipboard(doc.content) } catch (e) { /* clipboard unavailable */ }
+          }
+        },
+        title: 'Copy raw markdown',
+        'aria-label': 'Copy raw markdown',
+        style: { width: 25, height: 25, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: '1px solid var(--ui-stroke-tertiary)', borderRadius: 6, background: 'transparent', color: 'var(--ui-text-secondary)', cursor: 'pointer' },
+        children: jsx(CopyGlyph, {})
+      }),
+      jsx('button', {
+        type: 'button',
+        onClick: () => onInsert(name),
+        title: 'Insert /' + name,
+        'aria-label': 'Insert /' + name,
+        style: { width: 25, height: 25, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: '1px solid var(--ui-stroke-tertiary)', borderRadius: 6, background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer' },
+        children: jsx(InsertCommandGlyph, {})
+      }),
+      jsxs('span', {
+        key: 'trailing',
+        style: { marginLeft: 'auto', flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', gap: 8 },
+        children: [
+          jsx('span', {
+            key: 'note',
+            style: { fontSize: 10, color: 'var(--ui-text-quaternary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+            children: fileNote
+          }),
+          jsx('button', {
+            key: 'close',
+            type: 'button',
+            onClick: onClose,
+            title: 'Close preview',
+            'aria-label': 'Close skill preview',
+            style: { width: 25, height: 25, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 'none', borderRadius: 6, background: 'transparent', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: 15, lineHeight: 1 },
+            children: '×'
+          })
+        ]
+      })
+    ]
+  })
+}
+
+function SkillPreview({ name, onClose, onInsert, onOpenAvailable }) {
+  const qc = useQueryClient()
+  const profile = useProfile()
+  const filesQuery = useSkillFiles(name)
+  const fileBySkill = useValue($fileBySkill)
+  const files = filesQuery.data && filesQuery.data.ok && Array.isArray(filesQuery.data.files) ? filesQuery.data.files : []
+  const remembered = fileBySkill[name]
+  const currentPath = files.some(f => f.path === remembered)
+    ? remembered
+    : files.some(f => f.path.toUpperCase() === 'SKILL.MD') ? 'SKILL.md' : (files[0] ? files[0].path : '')
+  const docQuery = useSkillDoc(name, currentPath)
+  const [showFrontmatter, setShowFrontmatter] = useState(false)
+  const [anchor, setAnchor] = useState('')
+  const scrollRef = useRef(null)
+
+  useEffect(() => {
+    setShowFrontmatter(false)
+    setAnchor('')
+  }, [name, currentPath])
+
+  useEffect(() => {
+    if (!anchor || !scrollRef.current) return
+    const target = scrollRef.current.querySelector('#' + CSS.escape('lsi-' + slugifyHeading(anchor)))
+    if (target) target.scrollIntoView({ block: 'start' })
+  }, [anchor, docQuery.data])
+
+  const paths = useMemo(() => files.map(f => f.path), [files])
+
+  const onLink = href => {
+    const resolved = resolveDocLink(href, currentPath, paths)
+    if (!resolved) return
+    if (resolved.external) {
+      if (openExternal) openExternal(resolved.external)
+      return
+    }
+    if (resolved.anchor) {
+      setAnchor(resolved.anchor)
+      const target = scrollRef.current && scrollRef.current.querySelector('#' + CSS.escape('lsi-' + slugifyHeading(resolved.anchor)))
+      if (target) target.scrollIntoView({ block: 'start' })
+    }
+    if (resolved.file) {
+      choosePreviewFile(name, resolved.file)
+    }
+    if (resolved.missing) {
+      try { host.notify({ kind: 'info', message: 'Linked file is outside this skill: ' + resolved.missing }) } catch (e) { /* no toast */ }
+    }
+  }
+
+  const doc = docQuery.data && docQuery.data.ok ? docQuery.data : null
+  const parsed = useMemo(() => doc ? splitFrontmatter(doc.content) : { meta: {}, raw: '', body: '' }, [doc])
+  const isMain = currentPath.toUpperCase() === 'SKILL.MD'
+
+  let body
+  if (!rest) {
+    body = jsxs('div', { style: { padding: '16px', fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: [
+      jsx('div', { key: 'h', style: { fontWeight: 600, marginBottom: 4, color: 'var(--ui-text-secondary)' }, children: 'Skill preview needs the plugin backend' }),
+      jsx('div', { key: 'b', children: 'Enable Loaded Skills Indicator for the active profile in Capabilities → Plugins, then reload the pane.' })
+    ] })
+  } else if (filesQuery.isLoading && !filesQuery.data) {
+    body = jsx('div', { style: { padding: '14px 16px', fontSize: 11.5, opacity: 0.7 }, children: 'Reading skill files…' })
+  } else if (filesQuery.data && filesQuery.data.ok === false) {
+    body = jsxs('div', { style: { padding: '14px 16px', fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: [
+      jsx('div', { key: 'm', children: 'No skill files found for ' + name + '. It may be pruned, disabled, or uninstalled.' }),
+      onOpenAvailable ? jsx('button', {
+        key: 'a',
+        type: 'button',
+        onClick: onOpenAvailable,
+        style: { marginTop: 8, border: '1px solid var(--ui-stroke-tertiary)', borderRadius: 6, background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer', fontSize: 11, padding: '3px 8px' },
+        children: 'Browse available skills'
+      }) : null
+    ] })
+  } else if (docQuery.isLoading && !docQuery.data) {
+    body = jsx('div', { style: { padding: '14px 16px', fontSize: 11.5, opacity: 0.7 }, children: 'Loading ' + currentPath + '…' })
+  } else if (docQuery.data && docQuery.data.ok === false) {
+    body = jsxs('div', { style: { padding: '14px 16px', fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: [
+      jsx('div', { key: 'm', children: docQuery.data.error || 'Could not read this file.' }),
+      jsx('button', { key: 'r', type: 'button', onClick: () => qc.invalidateQueries({ queryKey: [...QUERY_KEY, 'doc', profile, name, currentPath] }), style: { marginTop: 8, border: '1px solid var(--ui-stroke-tertiary)', borderRadius: 6, background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer', fontSize: 11, padding: '3px 8px' }, children: 'Retry' })
+    ] })
+  } else if (!doc) {
+    body = jsx('div', { style: { padding: '14px 16px', fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: 'Select a Markdown file above.' })
+  } else {
+    const meta = parsed.meta
+    const metaLine = isMain && (meta.description || meta.category || meta.name)
+      ? jsxs('div', {
+          key: 'meta',
+          style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '6px 16px', borderBottom: '1px solid var(--ui-stroke-secondary)', fontSize: 10.5, color: 'var(--ui-text-quaternary)' },
+          children: [
+            meta.name ? jsx('span', { key: 'n', style: { fontWeight: 620, color: 'var(--ui-text-secondary)' }, children: meta.name }) : null,
+            meta.category ? jsx('span', { key: 'c', children: meta.category }) : null,
+            meta.description ? jsx('span', { key: 'd', style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '48ch' }, children: meta.description }) : null,
+            parsed.raw ? jsx('button', {
+              key: 'fm',
+              type: 'button',
+              onClick: () => setShowFrontmatter(v => !v),
+              style: { border: 'none', background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer', fontSize: 10.5, padding: 0, marginLeft: 'auto' },
+              children: showFrontmatter ? 'hide frontmatter' : 'frontmatter'
+            }) : null
+          ].filter(Boolean)
+        })
+      : null
+    body = jsxs('div', { key: 'doc', children: [
+      metaLine,
+      showFrontmatter && parsed.raw ? jsx('pre', { style: { ...MD.pre, padding: '10px 16px', borderBottom: '1px solid var(--ui-stroke-secondary)' }, children: parsed.raw }) : null,
+      jsx('div', {
+        key: 'md',
+        className: 'lsi-md',
+        style: MD.root,
+        children: [
+          jsx('style', { key: 'markers', children: MD.markerCss }),
+          parsed.body.trim() ? renderMarkdown(parsed.body, onLink) : jsx('div', { style: { color: 'var(--ui-text-quaternary)' }, children: 'This file is empty.' })
+        ]
+      })
+    ] })
+  }
+
+  return jsxs('div', {
+    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, overflow: 'hidden' },
+    children: [
+      jsx(PreviewToolbar, {
+        key: 'bar',
+        name,
+        files,
+        currentPath,
+        onSelectFile: path => choosePreviewFile(name, path),
+        onClose,
+        onInsert,
+        doc
+      }),
+      jsx('div', {
+        key: 'scroll',
+        ref: scrollRef,
+        style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto' },
+        children: body
+      })
+    ]
+  })
+}
+
 /* ---------- shared bits ---------- */
 
 
@@ -247,18 +906,33 @@ const DOT = full => ({
   opacity: full ? 1 : 0.8
 })
 
-function SkillRow({ skill }) {
+function SkillRow({ skill, selected, onActivate, onPreview }) {
   const full = skill.state === 'full'
+  const clickable = !!(onActivate || onPreview)
   return jsxs('div', {
+    role: clickable ? 'button' : undefined,
+    tabIndex: clickable ? 0 : undefined,
+    'aria-pressed': onActivate ? !!selected : undefined,
+    'aria-label': onActivate ? 'Preview skill ' + skill.name : undefined,
+    onClick: onActivate ? () => onActivate(skill.name) : undefined,
+    onKeyDown: onActivate ? e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        onActivate(skill.name)
+      }
+    } : undefined,
     style: {
       display: 'flex',
       alignItems: 'center',
       gap: 8,
       minHeight: 26,
-      padding: '4px 12px'
+      padding: '4px 12px',
+      cursor: onActivate ? 'pointer' : 'default',
+      background: selected ? 'var(--ui-stroke-tertiary)' : 'transparent',
+      boxShadow: selected ? 'inset 2px 0 0 var(--ui-accent)' : 'none'
     },
     children: [
-      jsx('span', { key: 'dot', style: DOT(full), title: full ? 'content in context' : 'pruned by compression' }),
+      jsx('span', { key: 'dot', style: DOT(full) }),
       jsx('span', {
         key: 'name',
         style: {
@@ -275,7 +949,17 @@ function SkillRow({ skill }) {
       }),
       full
         ? jsx('span', { key: 'tag', style: { fontSize: 10, color: 'var(--ui-text-quaternary)' }, children: 'in context' })
-        : jsx('span', { key: 'tag', style: { fontSize: 10, color: 'var(--ui-text-quaternary)', letterSpacing: '0.02em' }, children: 'pruned' })
+        : jsx('span', { key: 'tag', style: { fontSize: 10, color: 'var(--ui-text-quaternary)', letterSpacing: '0.02em' }, children: 'pruned' }),
+      onPreview
+        ? jsx('button', {
+            key: 'pv',
+            type: 'button',
+            onClick: e => { e.stopPropagation(); onPreview(skill.name) },
+            'aria-label': 'Preview skill ' + skill.name,
+            style: { border: 'none', background: 'transparent', color: 'var(--ui-accent)', cursor: 'pointer', fontSize: 12, padding: '0 2px', flex: '0 0 auto' },
+            children: '↗'
+          })
+        : null
     ]
   })
 }
@@ -328,20 +1012,72 @@ function RefreshButton({ onDone }) {
 
 /* ---------- status bar chip ---------- */
 
+/** 10px dot pair — the same vocabulary the popover rows already use: filled
+ *  while the body is in context, stuck through once compression pruned it
+ *  (a struck ring, so a count beside it cannot read as a letter O). */
+function Glyph({ kind }) {
+  const full = kind === 'full'
+  return jsx('svg', {
+    viewBox: '0 0 10 10',
+    width: 10,
+    height: 10,
+    'aria-hidden': 'true',
+    focusable: 'false',
+    style: { display: 'block', flex: '0 0 auto' },
+    children: full
+      ? jsx('circle', { cx: 5, cy: 5, r: 3.4, fill: 'var(--ui-accent)' })
+      : jsxs('g', {
+          children: [
+            jsx('circle', { cx: 5, cy: 5, r: 3.1, fill: 'none', stroke: 'currentColor', strokeWidth: 1.1 }),
+            jsx('line', { x1: 2.9, y1: 2.9, x2: 7.1, y2: 7.1, stroke: 'currentColor', strokeWidth: 1.1, strokeLinecap: 'round' })
+          ]
+        })
+  })
+}
+
+/** Visually hidden, still announced: the chip keeps its words for a screen
+ *  reader even though the status bar only has room for the counts. */
+const SR_ONLY = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  margin: -1,
+  padding: 0,
+  overflow: 'hidden',
+  clip: 'rect(0 0 0 0)',
+  whiteSpace: 'nowrap',
+  border: 0
+}
+
+/** `● 6 ⊘ 2` — the numbers stay, the labels become glyphs. Each group carries
+ *  its words in a tooltip, and the pair carries them once for assistive tech. */
+function ChipCounts({ count, pruned }) {
+  const group = (kind, n, label) =>
+    jsxs('span', {
+      key: kind,
+      title: label,
+      style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
+      children: [
+        jsx(Glyph, { key: 'g', kind }),
+        jsx('span', { key: 'n', style: { fontVariantNumeric: 'tabular-nums' }, children: String(n) })
+      ]
+    })
+  const kids = [group('full', count, count + (count === 1 ? ' skill loaded' : ' skills loaded'))]
+  if (pruned > 0) {
+    kids.push(group('pruned', pruned, pruned + (pruned === 1 ? ' skill pruned by compression' : ' skills pruned by compression')))
+  }
+  kids.push(jsx('span', { key: 'sr', style: SR_ONLY, children: count + ' loaded, ' + pruned + ' pruned' }))
+  return jsx('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 7 }, children: kids })
+}
+
 function ChipDetail() {
   const { data, isError, isLoading } = useSkills()
   if (!data) {
-    return jsx('span', { style: { opacity: 0.6 }, children: isLoading ? '…' : isError ? '?' : '0 loaded' })
+    if (isLoading) return jsx('span', { style: { opacity: 0.6 }, children: '…' })
+    if (isError) return jsx('span', { style: { opacity: 0.6 }, children: '?' })
+    return jsx(ChipCounts, { count: 0, pruned: 0 })
   }
-  const pruned = Array.isArray(data.pruned) ? data.pruned.length : 0
-  const kids = [
-    jsx('span', { key: 'n', style: { fontVariantNumeric: 'tabular-nums' }, children: String(data.count) }),
-    jsx('span', { key: 'l', children: ' loaded' })
-  ]
-  if (pruned > 0) {
-    kids.push(jsx('span', { key: 'p', style: { opacity: 0.7 }, children: ' · ' + pruned + ' pruned' }))
-  }
-  return jsxs('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 0 }, children: kids })
+  return jsx(ChipCounts, { count: data.count, pruned: Array.isArray(data.pruned) ? data.pruned.length : 0 })
 }
 
 function ChipIcon() {
@@ -361,6 +1097,18 @@ function ChipIcon() {
 }
 
 /* ---------- popover ---------- */
+
+/** Popover section header: the chip's glyph, then the label and count it
+ *  explains, so `● In context · 6` reads without a hover. */
+function GroupHeader({ kind, label, count, pad }) {
+  return jsxs('div', {
+    style: { display: 'flex', alignItems: 'center', gap: 5, padding: pad, fontSize: 10, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--ui-text-quaternary)' },
+    children: [
+      jsx(Glyph, { key: 'g', kind }),
+      jsx('span', { key: 't', style: { fontVariantNumeric: 'tabular-nums' }, children: label + ' · ' + count })
+    ]
+  })
+}
 
 function SkillsPanel({ onClose }) {
   const { data, isError, isLoading } = useSkills()
@@ -383,15 +1131,31 @@ function SkillsPanel({ onClose }) {
   } else {
     if (full.length) {
       body.push(
-        jsx('div', { key: 'fh', style: { padding: '6px 12px 2px', fontSize: 10, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--ui-text-quaternary)' }, children: 'In context · ' + full.length })
+        jsx(GroupHeader, { key: 'fh', kind: 'full', label: 'In context', count: full.length, pad: '6px 12px 2px' })
       )
-      full.forEach(s => body.push(jsx(SkillRow, { skill: s }, 'f-' + s.name)))
+      full.forEach(s => body.push(jsx(SkillRow, {
+        skill: s,
+        key: 'f-' + s.name,
+        onPreview: () => {
+          if (onClose) onClose()
+          selectSkill(s.name)
+          openSkillsPane('loaded')
+        }
+      })))
     }
     if (pruned.length) {
       body.push(
-        jsx('div', { key: 'ph', style: { padding: '8px 12px 2px', fontSize: 10, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--ui-text-quaternary)' }, children: 'Pruned · ' + pruned.length })
+        jsx(GroupHeader, { key: 'ph', kind: 'pruned', label: 'Pruned', count: pruned.length, pad: '8px 12px 2px' })
       )
-      pruned.forEach(s => body.push(jsx(SkillRow, { skill: s }, 'p-' + s.name)))
+      pruned.forEach(s => body.push(jsx(SkillRow, {
+        skill: s,
+        key: 'p-' + s.name,
+        onPreview: () => {
+          if (onClose) onClose()
+          selectSkill(s.name)
+          openSkillsPane('loaded')
+        }
+      })))
     }
   }
 
@@ -465,8 +1229,9 @@ function SkillsPanel({ onClose }) {
  *  `openWorkspace` re-fronts the same id instead of stacking duplicates, so
  *  repeated ⌘K presses are harmless; older desktops without it get the
  *  full-page route instead. */
-function openSkillsPane(view) {
+function openSkillsPane(view, skillName) {
   if (view === 'all' || view === 'loaded') $paneView.set(view)
+  if (skillName) selectSkill(skillName)
   if (!host || typeof host.openWorkspace !== 'function') {
     host.navigate(PAGE_PATH)
     return
@@ -484,52 +1249,58 @@ const VIEWS = [
   { id: 'all', label: 'available', hint: 'Every skill you can load' }
 ]
 
-const SWITCH_BRACKET = { color: 'var(--ui-text-quaternary)', fontSize: 11, opacity: 0.65 }
-
-/** `( loaded | available )` — two clickable words in brackets, so the switch
- *  reads as a toggle instead of two stray labels. */
+/** Segmented chip selector for the two views. */
 function ViewSwitch({ view }) {
-  const kids = [jsx('span', { key: 'open', style: SWITCH_BRACKET, children: '(' })]
-  VIEWS.forEach((v, i) => {
-    if (i > 0) kids.push(jsx('span', { key: 'sep-' + v.id, style: SWITCH_BRACKET, children: '|' }))
-    const active = v.id === view
-    kids.push(
-      jsx('button', {
+  return jsx('div', {
+    role: 'group',
+    'aria-label': 'Skills view',
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 2,
+      padding: 2,
+      border: '1px solid var(--ui-stroke-secondary)',
+      borderRadius: 999,
+      background: 'var(--ui-bg-elevated)',
+      flex: '0 0 auto'
+    },
+    children: VIEWS.map(v => {
+      const active = v.id === view
+      return jsx('button', {
         key: v.id,
         type: 'button',
         onClick: () => $paneView.set(v.id),
         'aria-pressed': active,
         title: v.hint,
         style: {
-          border: 'none',
-          background: 'transparent',
-          borderRadius: 3,
+          border: active ? '1px solid var(--ui-stroke-secondary)' : '1px solid transparent',
+          background: active ? 'var(--ui-stroke-tertiary)' : 'transparent',
+          borderRadius: 999,
           cursor: 'pointer',
           fontSize: 11,
           lineHeight: 1.4,
-          padding: '0 2px',
-          color: active ? 'var(--ui-accent)' : 'var(--ui-text-quaternary)',
-          fontWeight: active ? 650 : 400,
-          textDecoration: active ? 'underline' : 'none',
-          textUnderlineOffset: 2
+          padding: '3px 11px',
+          color: active ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)',
+          fontWeight: active ? 620 : 400
         },
         children: v.label
       })
-    )
+    })
   })
-  kids.push(jsx('span', { key: 'close', style: SWITCH_BRACKET, children: ')' }))
-  return jsx('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 3 }, children: kids })
 }
 
 /** One row in "All skills": name, description, and whether it is already in
- *  context. Clicking drops `/name` into the composer — never submits it. */
-function AvailableRow({ skill, state }) {
+ *  context. Click selects it and opens the Markdown preview below; double-click
+ *  or the `+` button puts `/name` in the composer without opening the preview. */
+function AvailableRow({ skill, state, selected, onPreview, onInsert }) {
   const full = state === 'full'
   const pruned = state === 'pruned'
   return jsxs('button', {
     type: 'button',
-    onClick: () => insertSkillCommand(skill.name),
-    title: skill.description ? skill.description + '\n\nClick to put /' + skill.name + ' in the composer' : 'Click to put /' + skill.name + ' in the composer',
+    'aria-pressed': !!selected,
+    'aria-label': 'Preview skill ' + skill.name,
+    onClick: () => onPreview(skill.name),
+    onDoubleClick: e => { e.stopPropagation(); onInsert(skill.name) },
     style: {
       display: 'flex',
       alignItems: 'baseline',
@@ -537,7 +1308,8 @@ function AvailableRow({ skill, state }) {
       width: '100%',
       textAlign: 'left',
       border: 'none',
-      background: 'transparent',
+      background: selected ? 'var(--ui-stroke-tertiary)' : 'transparent',
+      boxShadow: selected ? 'inset 2px 0 0 var(--ui-accent)' : 'none',
       color: 'inherit',
       cursor: 'pointer',
       padding: '4px 12px',
@@ -562,7 +1334,7 @@ function AvailableRow({ skill, state }) {
           key: 'n',
           style: {
             fontSize: 12,
-            fontWeight: full ? 620 : 400,
+            fontWeight: full || selected ? 620 : 400,
             color: pruned ? 'var(--ui-text-quaternary)' : 'inherit',
             overflow: 'hidden',
             textOverflow: 'ellipsis',
@@ -588,19 +1360,73 @@ function AvailableRow({ skill, state }) {
       jsx('span', {
         key: 'tag',
         style: { flex: '0 0 auto', fontSize: 10, color: 'var(--ui-text-quaternary)', alignSelf: 'center' },
-        children: full ? 'in context' : pruned ? 'pruned' : '+'
+        children: full ? 'in context' : pruned ? 'pruned' : ''
+      }),
+      jsx('span', {
+        key: 'insert',
+        role: 'button',
+        tabIndex: 0,
+        'aria-label': 'Insert /' + skill.name + ' into the composer',
+        onClick: e => { e.stopPropagation(); onInsert(skill.name) },
+        onKeyDown: e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            e.stopPropagation()
+            onInsert(skill.name)
+          }
+        },
+        style: { flex: '0 0 auto', fontSize: 12, color: 'var(--ui-accent)', alignSelf: 'center', padding: '0 3px', cursor: 'pointer' },
+        children: '+'
       })
-    ].filter(Boolean)
+    ]
   })
 }
 
-/** The pane body: "Loaded" is the original transcript view; "All skills" is the
- *  inventory you can load from. Same docked column, one switch. */
-function SkillsPane() {
+/** Shared browser used by both the docked pane and the full page.
+ *  Clicking a skill opens the Markdown preview below; default split is 25%
+ *  list / 75% preview, resizable by dragging the divider, closable with × or
+ *  Escape. Both views (loaded and available) share the same selection. */
+function SkillsBrowser({ compact }) {
   const view = useValue($paneView)
+  const selected = useValue($selectedSkill)
+  const split = useValue($splitPct)
+  const profile = useProfile()
   const loadedQuery = useSkills()
   const availableQuery = useAvailableSkills()
   const [filter, setFilter] = useState('')
+  const [dragging, setDragging] = useState(false)
+  const containerRef = useRef(null)
+  const lastProfile = useRef(profile)
+
+  useEffect(() => {
+    if (lastProfile.current && lastProfile.current !== profile) selectSkill(null)
+    lastProfile.current = profile
+  }, [profile])
+
+  useEffect(() => {
+    if (!selected) return
+    const onKey = e => {
+      if (e.key === 'Escape' && e.target && e.target.tagName !== 'SELECT') selectSkill(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selected])
+
+  useEffect(() => {
+    if (!dragging) return
+    const onMove = e => {
+      const box = containerRef.current && containerRef.current.getBoundingClientRect()
+      if (!box || !box.height) return
+      setSplitPct(((box.bottom - e.clientY) / box.height) * 100)
+    }
+    const onUp = () => setDragging(false)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+  }, [dragging])
 
   const loaded = loadedQuery.data && Array.isArray(loadedQuery.data.skills) ? loadedQuery.data.skills : []
   const loadedState = useMemo(() => {
@@ -646,7 +1472,12 @@ function SkillsPane() {
     if (!shownLoaded.length) {
       body.push(jsx('div', { key: 'empty', style: { padding: '8px 12px', fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: loaded.length ? 'No skill matches that filter.' : 'No skills have been read into this conversation.' }))
     } else {
-      for (const s of shownLoaded) body.push(jsx(SkillRow, { skill: s }, 'l-' + s.name))
+      for (const s of shownLoaded) body.push(jsx(SkillRow, {
+        skill: s,
+        key: 'l-' + s.name,
+        selected: selected === s.name,
+        onActivate: togglePreview
+      }))
     }
   } else if (!shownAvailable.length) {
     body.push(jsx('div', { key: 'empty', style: { padding: '8px 12px', fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: available.length ? 'No skill matches that filter.' : 'No skills found on disk.' }))
@@ -659,8 +1490,19 @@ function SkillsPane() {
           children: group.category
         })
       )
-      for (const s of group.items) body.push(jsx(AvailableRow, { skill: s, state: loadedState[s.name] || '' }, 'a-' + s.name))
+      for (const s of group.items) body.push(jsx(AvailableRow, {
+        skill: s,
+        state: loadedState[s.name] || '',
+        key: 'a-' + s.name,
+        selected: selected === s.name,
+        onPreview: togglePreview,
+        onInsert: insertSkillCommand
+      }))
     }
+  }
+
+  function togglePreview(name) {
+    selectSkill(selected === name ? null : name)
   }
 
   const headCount =
@@ -668,21 +1510,30 @@ function SkillsPane() {
       ? full + ' in context · ' + pruned + ' pruned'
       : available.length + ' available · ' + full + ' loaded'
 
-  const footNote =
+  const selectedHiddenByFilter = selected && q && !shownLoaded.some(s => s.name === selected) && !shownAvailable.some(s => s.name === selected)
+  const footNoteBase =
     view === 'loaded'
       ? loadedQuery.data && loadedQuery.data.degraded
         ? 'Backend off — display transcript'
-        : 'live from the transcript'
-      : 'click a skill to put /name in the composer'
+        : 'click a skill to preview its SKILL.md'
+      : 'click to preview · + or double-click to insert /name'
+  const footNote = selectedHiddenByFilter ? footNoteBase + ' · preview hidden by filter' : footNoteBase
 
   return jsxs('div', {
-    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, gap: 8, padding: '10px 12px' },
+    ref: containerRef,
+    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, gap: 8, padding: compact ? '10px 12px' : '14px 18px' },
     children: [
-      jsxs('div', { key: 'head', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }, children: [
+      jsxs('div', { key: 'head', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 28 }, children: [
         jsx(ViewSwitch, { key: 's', view }),
-        jsx(RefreshButton, { key: 'r' })
+        jsxs('div', {
+          key: 'r',
+          style: { display: 'inline-flex', alignItems: 'center', gap: 8, marginLeft: 'auto', fontSize: 10.5, color: 'var(--ui-text-quaternary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+          children: [
+            jsx('span', { key: 'c', children: headCount }),
+            jsx(RefreshButton, { key: 'b' })
+          ]
+        })
       ] }),
-      jsx('div', { key: 'count', style: { fontSize: 10.5, color: 'var(--ui-text-quaternary)', fontVariantNumeric: 'tabular-nums' }, children: headCount }),
       jsx('input', {
         key: 'filter',
         value: filter,
@@ -702,10 +1553,47 @@ function SkillsPane() {
           flex: '0 0 auto'
         }
       }),
-      jsx('div', {
-        key: 'list',
-        style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 8, padding: '4px 0' },
-        children: body
+      jsxs('div', {
+        key: 'splitter',
+        style: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 4 },
+        children: [
+          jsx('div', {
+            key: 'list',
+            'aria-label': 'Skill list',
+            style: {
+              flex: selected ? '0 0 calc((100% - 14px) * ' + ((100 - split) / 100).toFixed(4) + ')' : '1 1 auto',
+              minHeight: selected ? 70 : 0,
+              overflowY: 'auto',
+              border: '1px solid var(--ui-stroke-secondary)',
+              borderRadius: 8,
+              padding: '4px 0'
+            },
+            children: body
+          }),
+          selected
+            ? jsx('div', {
+                key: 'divider',
+                role: 'separator',
+                'aria-orientation': 'horizontal',
+                'aria-label': 'Resize skill preview',
+                onPointerDown: e => { e.preventDefault(); setDragging(true) },
+                style: { flex: '0 0 6px', cursor: 'row-resize', display: 'flex', alignItems: 'center', justifyContent: 'center', touchAction: 'none' },
+                children: jsx('span', { style: { width: 36, height: 2, borderRadius: 2, background: dragging ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)' } })
+              })
+            : null,
+          selected
+            ? jsx('div', {
+                key: 'preview',
+                style: { flex: '1 1 0', minHeight: 0 },
+                children: jsx(SkillPreview, {
+                  name: selected,
+                  onClose: () => selectSkill(null),
+                  onInsert: insertSkillCommand,
+                  onOpenAvailable: () => $paneView.set('all')
+                })
+              })
+            : null
+        ]
       }),
       jsxs('div', { key: 'foot', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 10.5, color: 'var(--ui-text-quaternary)' }, children: [
         jsx('span', { key: 'n', style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: footNote }),
@@ -721,72 +1609,14 @@ function SkillsPane() {
   })
 }
 
+function SkillsPane() {
+  return jsx(SkillsBrowser, { compact: true })
+}
 
 /* ---------- full page (deep link / roomy view) ---------- */
 
-
 function SkillsPage() {
-  const { data, isError, isLoading } = useSkills()
-  const [filter, setFilter] = useState('')
-  const skills = data && Array.isArray(data.skills) ? data.skills : []
-  const shown = useMemo(() => {
-    const q = filter.trim().toLowerCase()
-    return q ? skills.filter(s => s.name.toLowerCase().includes(q)) : skills
-  }, [skills, filter])
-
-  const full = skills.filter(s => s.state === 'full').length
-  const pruned = skills.filter(s => s.state === 'pruned').length
-
-  return jsxs('div', {
-    style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, padding: '18px 22px', gap: 12 },
-    children: [
-      jsxs('div', { key: 'head', style: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }, children: [
-        jsx('div', { key: 't', style: { fontSize: 16, fontWeight: 650 }, children: 'Loaded skills' }),
-        jsx('div', { key: 's', style: { fontSize: 11.5, color: 'var(--ui-text-quaternary)' }, children: full + ' in context · ' + pruned + ' pruned · ' + (data ? REFRESH_MS / 1000 : '–') + 's refresh' })
-      ] }),
-      jsxs('div', { key: 'bar', style: { display: 'flex', alignItems: 'center', gap: 8 }, children: [
-        jsx('input', {
-          key: 'f',
-          value: filter,
-          onChange: e => setFilter(e.target.value),
-          placeholder: 'Filter skills…',
-          style: {
-            flex: '0 1 260px',
-            height: 28,
-            padding: '0 9px',
-            fontSize: 12,
-            color: 'inherit',
-            background: 'transparent',
-            border: '1px solid var(--ui-stroke-secondary)',
-            borderRadius: 7,
-            outline: 'none'
-          }
-        }),
-        jsx(RefreshButton, { key: 'r' }),
-        jsx('span', { key: 'n', style: { fontSize: 11, color: 'var(--ui-text-quaternary)' }, children: shown.length + ' shown' })
-      ] }),
-      jsxs('div', {
-        key: 'list',
-        style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', border: '1px solid var(--ui-stroke-secondary)', borderRadius: 9, padding: '6px 0' },
-        children: [
-          isLoading && !data
-            ? jsx('div', { style: { padding: '10px 12px', fontSize: 12, opacity: 0.7 }, children: 'Reading transcript…' }, 'load')
-            : isError
-              ? jsx('div', { style: { padding: '10px 12px', fontSize: 12 }, children: 'Could not read loaded skills.' }, 'err')
-              : shown.length
-                ? shown.map(s => jsx(SkillRow, { skill: s }, s.name))
-                : jsx('div', { style: { padding: '10px 12px', fontSize: 12, color: 'var(--ui-text-quaternary)' }, children: skills.length ? 'No skill matches that filter.' : 'No skills have been read into this conversation.' }, 'empty')
-        ]
-      }),
-      jsx('div', {
-        key: 'foot',
-        style: { fontSize: 10.5, color: 'var(--ui-text-quaternary)' },
-        children: data && data.degraded
-          ? 'Backend unavailable for this profile — showing the display transcript, which cannot see pruned tool bodies.'
-          : 'A skill counts as loaded while its body is still in the transcript; compression replaces it with a pruned marker and it is ghosted here.'
-      })
-    ]
-  })
+  return jsx(SkillsBrowser, { compact: false })
 }
 
 /* ---------- live refresh ---------- */
@@ -825,8 +1655,23 @@ export default {
     }
     try {
       writeClipboard = ctx.os && typeof ctx.os.writeClipboard === 'function' ? ctx.os.writeClipboard.bind(ctx.os) : null
+      openExternal = ctx.os && typeof ctx.os.openExternal === 'function' ? ctx.os.openExternal.bind(ctx.os) : null
     } catch (e) {
       writeClipboard = null
+      openExternal = null
+    }
+    try {
+      storage = ctx.storage || null
+      if (storage && typeof storage.get === 'function') {
+        const prefs = storage.get('preview')
+        if (prefs && typeof prefs === 'object') {
+          if (typeof prefs.selected === 'string' || prefs.selected === null) $selectedSkill.set(prefs.selected)
+          if (prefs.files && typeof prefs.files === 'object') $fileBySkill.set(prefs.files)
+          if (typeof prefs.split === 'number') setSplitPct(prefs.split)
+        }
+      }
+    } catch (e) {
+      storage = null
     }
     try {
       ctx.onEvent('*', onGatewayEvent)
